@@ -500,9 +500,9 @@ namespace TestNs {
     public async Task RemoveMethods_CompilationErrors_LeavesFileUnchanged(bool introduceAfterRemoval)
     {
         var code = "public class C { public void Unused() { } public void Broken() { Missing(); } }";
-        // 刪除 partial 方法的定義會留下實作，編譯驗證必須攔截。
+        // 泛型介面的宣告不會連帶刪除，只刪實作會產生 CS0535，編譯驗證必須攔截。
         if (introduceAfterRemoval)
-            code = "public partial class C { partial void Unused(); partial void Unused() { } }";
+            code = "public interface I<T> { void Unused(); } public class C : I<int> { public void Unused() { } }";
         var path = await TestSolutionBuilder.CreateSolutionAsync(("Code.cs", code));
         try
         {
@@ -552,4 +552,186 @@ namespace TestNs {
         finally { TestSolutionBuilder.Cleanup(path); }
     }
 
+    private static string SourcePath(string path, params string[] parts) =>
+        Path.Combine(new[] { Path.GetDirectoryName(path)! }.Concat(parts).ToArray());
+
+    /// <summary>
+    /// 驗證同型別的多個 explicit 實作有可區分的顯示名稱，且只刪除選取的介面成員。
+    /// </summary>
+    [Fact]
+    public async Task ExplicitImplementations_AreDistinguishable_AndOnlySelectedIsRemoved()
+    {
+        var code = "public interface IA { void Run(); }\npublic interface IB { void Run(); }\npublic class C : IA, IB { void IA.Run() { } void IB.Run() { } }";
+        var path = await TestSolutionBuilder.CreateSolutionAsync(("Code.cs", code));
+        try
+        {
+            var results = (await ReferenceChecker.Check(path)).Where(r => r.Signature.Contains(" C.")).ToList();
+            Assert.Equal(2, results.Select(r => r.DisplayName).Distinct().Count());
+
+            var (result, _) = await ReferenceChecker.RemoveMethodAsync(path, results.Single(r => r.Signature.Contains("IB.Run")));
+            Assert.Equal(RemoveResult.Success, result);
+            var source = await File.ReadAllTextAsync(SourcePath(path, "Code.cs"));
+            Assert.Contains("void IA.Run()", source);
+            Assert.DoesNotContain("IB.Run", source);
+        }
+        finally { TestSolutionBuilder.Cleanup(path); }
+    }
+
+    /// <summary>
+    /// 驗證介面不在原始碼中時，不會連帶刪除其他類別的實作。
+    /// </summary>
+    [Theory]
+    [InlineData("public new void Dispose()")]
+    [InlineData("void System.IDisposable.Dispose()")]
+    public async Task RemoveMethod_ExternalInterface_KeepsOtherImplementations(string declaration)
+    {
+        var code = "public class Root : System.IDisposable { public void Dispose() { } }\n" +
+            $"public class A : Root, System.IDisposable {{ {declaration} {{ }} }}\n" +
+            $"public class B : Root, System.IDisposable {{ {declaration} {{ }} }}";
+        var path = await TestSolutionBuilder.CreateSolutionAsync(("Code.cs", code));
+        try
+        {
+            var target = (await ReferenceChecker.Check(path)).Single(r => r.Signature.Contains(" A."));
+            var (result, message) = await ReferenceChecker.RemoveMethodAsync(path, target);
+            Assert.True(result == RemoveResult.Success, message);
+            var lines = await File.ReadAllLinesAsync(SourcePath(path, "Code.cs"));
+            Assert.Contains("Dispose()", lines[0]);
+            Assert.DoesNotContain("Dispose()", lines[1]);
+            Assert.Contains("Dispose()", lines[2]);
+        }
+        finally { TestSolutionBuilder.Cleanup(path); }
+    }
+
+    /// <summary>
+    /// 驗證刪除方法時保留前置處理指令，寫出的檔案仍可編譯。
+    /// </summary>
+    [Theory]
+    [InlineData("#region Helpers", "#endregion")]
+    [InlineData("#if true", "#endif")]
+    public async Task RemoveMethod_KeepsDirectivesBalanced(string open, string close)
+    {
+        var code = $"public class C {{\n{open}\n    /// <summary>doc</summary>\n    private void Unused() {{ }}\n{close}\n    public void Keep() {{ }}\n}}\n";
+        var path = await TestSolutionBuilder.CreateSolutionAsync(("Code.cs", code));
+        try
+        {
+            var target = (await ReferenceChecker.Check(path)).Single(r => r.Signature.Contains("Unused"));
+            var (result, message) = await ReferenceChecker.RemoveMethodAsync(path, target);
+            Assert.True(result == RemoveResult.Success, message);
+            Assert.Equal(
+                $"public class C {{\n{open}\n{close}\n    public void Keep() {{ }}\n}}\n",
+                await File.ReadAllTextAsync(SourcePath(path, "Code.cs")));
+        }
+        finally { TestSolutionBuilder.Cleanup(path); }
+    }
+
+    /// <summary>
+    /// 驗證同一實體檔案屬於多個專案（各有不同編譯符號）時，所有刪除都會保留在檔案中。
+    /// </summary>
+    [Fact]
+    public async Task RemoveMethods_LinkedFile_AppliesAllRemovals()
+    {
+        var code = "public class C {\n    public void Shared() { }\n#if EXTRA\n    public void Extra() { }\n#endif\n    public void Keep() { }\n}\n";
+        var path = await TestSolutionBuilder.CreateMultiProjectSolutionAsync(new[]
+        {
+            ("ProjectA", "Code.cs", code),
+            ("ProjectB", "Other.cs", "public class Other { }")
+        });
+        try
+        {
+            var projectB = SourcePath(path, "ProjectB", "ProjectB.csproj");
+            await File.WriteAllTextAsync(projectB, (await File.ReadAllTextAsync(projectB)).Replace("</Project>",
+                "<PropertyGroup><DefineConstants>$(DefineConstants);EXTRA</DefineConstants></PropertyGroup>" +
+                "<ItemGroup><Compile Include=\"../ProjectA/Code.cs\" /></ItemGroup></Project>"));
+
+            var results = await ReferenceChecker.Check(path);
+            var targets = new[]
+            {
+                results.First(r => r.Signature.Contains("Shared") && r.ProjectPath.EndsWith("ProjectA.csproj")),
+                results.Single(r => r.Signature.Contains("Extra"))
+            };
+            var (result, message) = await ReferenceChecker.RemoveMethodsAsync(path, targets);
+            Assert.True(result == RemoveResult.Success, message);
+            Assert.Equal(
+                "public class C {\n#if EXTRA\n#endif\n    public void Keep() { }\n}\n",
+                await File.ReadAllTextAsync(SourcePath(path, "ProjectA", "Code.cs")));
+        }
+        finally { TestSolutionBuilder.Cleanup(path); }
+    }
+
+    /// <summary>
+    /// 驗證 MSBuild 警告不會中止掃描與刪除。
+    /// </summary>
+    [Fact]
+    public async Task MSBuildWarning_DoesNotStopScanOrRemoval()
+    {
+        var path = await TestSolutionBuilder.CreateProjectAsync(("Code.cs", "public class C { public void Unused() { } }"));
+        try
+        {
+            await File.WriteAllTextAsync(path, (await File.ReadAllTextAsync(path)).Replace("</Project>",
+                "<Target Name=\"Warn\" BeforeTargets=\"CoreCompile\"><Warning Text=\"sample-warning\" /></Target></Project>"));
+            var warnings = new List<string>();
+            var target = (await ReferenceChecker.Check(path, warnings)).Single();
+            Assert.Contains(warnings, w => w.Contains("sample-warning"));
+            var (result, message) = await ReferenceChecker.RemoveMethodAsync(path, target);
+            Assert.True(result == RemoveResult.Success, message);
+        }
+        finally { TestSolutionBuilder.Cleanup(path); }
+    }
+
+    /// <summary>
+    /// 驗證專案真的無法載入（SDK 不存在）時仍會中止，不會誤判為警告。
+    /// </summary>
+    [Fact]
+    public async Task MSBuildLoadError_StillStopsScan()
+    {
+        var path = await TestSolutionBuilder.CreateProjectAsync(("Code.cs", "public class C { public void Unused() { } }"));
+        try
+        {
+            await File.WriteAllTextAsync(path, (await File.ReadAllTextAsync(path)).Replace("Microsoft.NET.Sdk", "No.Such.Sdk"));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => ReferenceChecker.Check(path));
+        }
+        finally { TestSolutionBuilder.Cleanup(path); }
+    }
+
+    /// <summary>
+    /// 驗證選取 partial 方法的任一宣告時，定義與實作會一起刪除。
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task RemoveMethod_PartialMethod_RemovesBothParts(int index)
+    {
+        var path = await TestSolutionBuilder.CreateSolutionAsync(
+            ("Code.cs", "public partial class C { partial void Unused(); partial void Unused() { } }"));
+        try
+        {
+            var target = (await ReferenceChecker.Check(path))[index];
+            var (result, message) = await ReferenceChecker.RemoveMethodAsync(path, target);
+            Assert.True(result == RemoveResult.Success, message);
+            Assert.DoesNotContain("Unused", await File.ReadAllTextAsync(SourcePath(path, "Code.cs")));
+        }
+        finally { TestSolutionBuilder.Cleanup(path); }
+    }
+
+    /// <summary>
+    /// 驗證結果訊息會列出連帶刪除的方法。
+    /// </summary>
+    [Fact]
+    public async Task RemoveMethod_ReportsCascadedMethods()
+    {
+        var path = await TestSolutionBuilder.CreateSolutionAsync(("Code.cs",
+            "public interface I { void Run(); } public class A : I { void I.Run() { } } public class B : I { public void Run() { } }"));
+        try
+        {
+            var target = (await ReferenceChecker.Check(path)).Single(r => r.Signature.Contains(" A."));
+            var cascaded = await ReferenceChecker.GetCascadedMethodsAsync(path, new[] { target });
+            Assert.Equal(2, cascaded.Count);
+            Assert.DoesNotContain(target, cascaded);
+
+            var (_, message) = await ReferenceChecker.RemoveMethodAsync(path, target);
+            Assert.Contains("連帶刪除 2 個", message);
+            Assert.Contains("B.Run()", message);
+        }
+        finally { TestSolutionBuilder.Cleanup(path); }
+    }
 }

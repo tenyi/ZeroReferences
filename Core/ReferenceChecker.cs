@@ -1,10 +1,13 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Resources;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.MSBuild;
+using Microsoft.CodeAnalysis.Text;
 
 namespace ZeroReferences
 {
@@ -31,11 +34,19 @@ namespace ZeroReferences
         int SpanStart)
     {
         /// <summary>
-        /// 顯示給使用者的完整方法簽名。
+        /// 方法名稱所在行號（從 1 起算）。
         /// </summary>
-        public string DisplayName => $"{Signature} [{ProjectPath}: {DocumentPath}]";
+        public int Line { get; init; }
 
-        public override string ToString() => Signature;
+        /// <summary>
+        /// 顯示給使用者的完整方法簽名與位置。
+        /// </summary>
+        public string DisplayName => $"{Signature} [{ProjectPath}: {DocumentPath}:{Line}]";
+
+        /// <summary>
+        /// ListBox 直接以此物件為項目，因此回傳顯示名稱。
+        /// </summary>
+        public override string ToString() => DisplayName;
     }
 
     /// <summary>
@@ -55,6 +66,7 @@ namespace ZeroReferences
             memberOptions: SymbolDisplayMemberOptions.IncludeAccessibility |
                            SymbolDisplayMemberOptions.IncludeType |
                            SymbolDisplayMemberOptions.IncludeContainingType |
+                           SymbolDisplayMemberOptions.IncludeExplicitInterface |
                            SymbolDisplayMemberOptions.IncludeParameters,
             parameterOptions: SymbolDisplayParameterOptions.IncludeType |
                               SymbolDisplayParameterOptions.IncludeParamsRefOut,
@@ -120,9 +132,10 @@ namespace ZeroReferences
         /// 分析指定的解決方案檔案，找出所有未被引用的 public / private / protected 方法。
         /// </summary>
         /// <param name="solutionPath">.sln/.slnx/.csproj 檔案的完整路徑。</param>
+        /// <param name="warnings">若提供，會加入 MSBuild 載入時的警告訊息。</param>
         /// <returns>回傳包含所有未參照方法及其來源位置的清單。</returns>
         /// <exception cref="ArgumentException">當路徑為空、格式不正確或檔案不存在時拋出。</exception>
-        public static async Task<List<MethodResult>> Check(string solutionPath)
+        public static async Task<List<MethodResult>> Check(string solutionPath, ICollection<string>? warnings = null)
         {
             // 存放未參照方法的清單
             List<MethodResult> list = new List<MethodResult>();
@@ -143,8 +156,8 @@ namespace ZeroReferences
             }
 
             // ===== 建立工作區並開啟解決方案或專案 =====
-            using var workspace = CreateWorkspace(out var loadFailures);
-            var solution = await OpenSolutionOrProjectAsync(workspace, solutionPath);
+            using var workspace = CreateWorkspace(out var loadFailures, out var loadWarnings);
+            var solution = await OpenSolutionOrProjectAsync(workspace, solutionPath, loadFailures, loadWarnings);
             if (loadFailures.Count > 0)
                 throw new InvalidOperationException(FormatLoadFailureMessage(loadFailures));
 
@@ -165,9 +178,6 @@ namespace ZeroReferences
                 if (symbol.Name == "Main")
                     continue;
 
-                // 使用統一格式取得完整簽名（含存取修飾詞）
-                string name = GetMethodSignature(symbol);
-
                 // 使用 SymbolFinder 在整個解決方案中查詢此方法的所有引用位置
                 var references = await SymbolFinder.FindReferencesAsync(symbol, solution);
                 var referenceCount = references.Sum(r => r.Locations.Count());
@@ -175,17 +185,108 @@ namespace ZeroReferences
                 // 引用次數為 0，表示此方法是孤兒方法
                 if (referenceCount == 0)
                 {
-                    list.Add(new MethodResult(
-                        name,
-                        project.FilePath ?? string.Empty,
-                        document.FilePath ?? string.Empty,
-                        method.SpanStart));
+                    list.Add(CreateMethodResult(project, document, method, symbol));
                 }
             }
 
             if (loadFailures.Count > 0)
                 throw new InvalidOperationException(FormatLoadFailureMessage(loadFailures));
-            return list;
+            foreach (var warning in loadWarnings)
+                warnings?.Add(warning);
+
+            // 多目標框架專案的每個框架都會列出同一宣告，只保留一筆
+            return list.Distinct().ToList();
+        }
+
+        /// <summary>
+        /// 建立指向指定宣告的結果模型。
+        /// </summary>
+        private static MethodResult CreateMethodResult(
+            Project project, Document document, MethodDeclarationSyntax method, IMethodSymbol symbol) =>
+            new MethodResult(
+                GetMethodSignature(symbol),
+                project.FilePath ?? string.Empty,
+                document.FilePath ?? string.Empty,
+                method.SpanStart)
+            {
+                Line = method.Identifier.GetLocation().GetLineSpan().StartLinePosition.Line + 1
+            };
+
+        /// <summary>
+        /// 列出刪除指定方法時會連帶刪除的其他方法，不修改任何檔案。
+        /// </summary>
+        /// <param name="solutionPath">.sln/.slnx/.csproj 檔案的完整路徑。</param>
+        /// <param name="methods">使用者選取的方法。</param>
+        /// <returns>未選取但會一併刪除的方法（介面宣告、其他實作、override、partial 的另一半）。</returns>
+        /// <exception cref="InvalidOperationException">專案載入不完整時拋出。</exception>
+        public static async Task<List<MethodResult>> GetCascadedMethodsAsync(
+            string solutionPath, IReadOnlyCollection<MethodResult> methods)
+        {
+            using var workspace = CreateWorkspace(out var loadFailures, out var loadWarnings);
+            var solution = await OpenSolutionOrProjectAsync(workspace, solutionPath, loadFailures, loadWarnings);
+            if (loadFailures.Count > 0)
+                throw new InvalidOperationException(FormatLoadFailureMessage(loadFailures));
+
+            return (await PlanRemovalAsync(solution, methods)).cascaded;
+        }
+
+        /// <summary>
+        /// 計算完整的刪除範圍：找到的選取方法、連帶刪除的方法，以及對應的語法節點。
+        /// </summary>
+        private static async Task<(
+            Dictionary<Microsoft.CodeAnalysis.DocumentId, HashSet<MethodDeclarationSyntax>> nodesToRemove,
+            HashSet<MethodResult> found,
+            List<MethodResult> cascaded)> PlanRemovalAsync(
+            Solution solution, IReadOnlyCollection<MethodResult> methods)
+        {
+            var nodesToRemove = new Dictionary<Microsoft.CodeAnalysis.DocumentId, HashSet<MethodDeclarationSyntax>>();
+            var found = new HashSet<MethodResult>();
+            var allMethods = await EnumerateMethodsAsync(solution);
+
+            foreach (var target in methods.Distinct())
+            {
+                if (!allMethods.Any(m => IsSameDeclaration(target, m.project, m.document, m.method, m.symbol)))
+                    continue;
+
+                // 多目標框架或連結檔案中，同一宣告會出現在多個 Document；刪除會影響全部，必須一起檢查
+                var declarations = allMethods.Where(m =>
+                    m.method.SpanStart == target.SpanStart
+                    && string.Equals(m.document.FilePath, target.DocumentPath, StringComparison.Ordinal)).ToList();
+
+                // 檔案在掃描後可能已變動；已有引用時視為過期，不刪除
+                var unreferenced = true;
+                foreach (var declaration in declarations)
+                    unreferenced = unreferenced && await IsStillUnreferencedAsync(solution, declaration.symbol);
+                if (!unreferenced)
+                    continue;
+
+                found.Add(target);
+                foreach (var (_, document, method, symbol) in declarations)
+                {
+                    AddNodeToRemove(document.Id, method, nodesToRemove);
+                    await MarkRelatedMethodsForRemoval(solution, symbol, nodesToRemove);
+                }
+            }
+
+            var selected = found.Select(m => (m.DocumentPath, m.SpanStart)).ToHashSet();
+            var cascaded = allMethods
+                .Where(m => nodesToRemove.TryGetValue(m.document.Id, out var nodes) && nodes.Contains(m.method))
+                .Select(m => CreateMethodResult(m.project, m.document, m.method, m.symbol))
+                .DistinctBy(m => (m.DocumentPath, m.SpanStart))
+                .Where(m => !selected.Contains((m.DocumentPath, m.SpanStart)))
+                .ToList();
+
+            return (nodesToRemove, found, cascaded);
+        }
+
+        /// <summary>
+        /// 取得刪除方法時要移除的文字範圍，包含方法前的註解與空白，但保留前置處理指令。
+        /// </summary>
+        private static TextSpan GetRemovalSpan(MethodDeclarationSyntax method)
+        {
+            var directives = method.GetLeadingTrivia().Where(trivia => trivia.IsDirective).ToList();
+            var start = directives.Count > 0 ? directives[^1].FullSpan.End : method.FullSpan.Start;
+            return TextSpan.FromBounds(start, method.FullSpan.End);
         }
 
         /// <summary>
@@ -201,37 +302,12 @@ namespace ZeroReferences
             string solutionPath, IReadOnlyCollection<MethodResult> methods)
         {
             // ===== 建立工作區並開啟解決方案或專案 =====
-            using var workspace = CreateWorkspace(out var loadFailures);
-            var solution = await OpenSolutionOrProjectAsync(workspace, solutionPath);
+            using var workspace = CreateWorkspace(out var loadFailures, out var loadWarnings);
+            var solution = await OpenSolutionOrProjectAsync(workspace, solutionPath, loadFailures, loadWarnings);
             if (loadFailures.Count > 0)
                 return (RemoveResult.Failed, FormatLoadFailureMessage(loadFailures));
 
-            // 用於記錄需要從各文件中刪除的方法語法節點
-            var nodesToRemove = new Dictionary<Microsoft.CodeAnalysis.DocumentId, HashSet<MethodDeclarationSyntax>>();
-
-            // 記錄每個結果是否找到對應宣告
-            var foundMethods = new HashSet<MethodResult>();
-            var allMethods = await EnumerateMethodsAsync(solution);
-
-            // ===== 依專案、文件與宣告位置尋找目標方法 =====
-            foreach (var target in methods)
-            {
-                foreach (var (project, document, method, symbol) in allMethods)
-                {
-                    if (!IsSameDeclaration(target, project, document, method, symbol))
-                        continue;
-
-                    // 檔案在掃描後可能已變動；內容不符或已有引用時視為過期，不刪除
-                    if (!await IsStillUnreferencedAsync(solution, symbol))
-                        break;
-
-                    foundMethods.Add(target);
-                    AddNodeToRemove(document.Id, method, nodesToRemove);
-
-                    await MarkRelatedMethodsForRemoval(solution, symbol, nodesToRemove);
-                    break;
-                }
-            }
+            var (nodesToRemove, foundMethods, cascaded) = await PlanRemovalAsync(solution, methods);
 
             // ===== 檢查是否有未找到的簽名 =====
             var notFound = methods.Where(method => !foundMethods.Contains(method)).ToList();
@@ -241,35 +317,25 @@ namespace ZeroReferences
             }
 
             // ===== 執行刪除操作 =====
-            // 使用 TrackNodes / GetCurrentNode 追蹤機制，正確處理
-            // 同一文件中多個節點（含介面方法）的刪除。
+            // 同一實體檔案可能對應多個 Document，因此依檔案合併刪除範圍，
+            // 並將相同內容套用到所有對應的 Document。以文字更新，驗證時才會重新剖析。
             var updatedSolution = solution;
 
-            foreach (var kvp in nodesToRemove)
+            foreach (var file in nodesToRemove.GroupBy(kvp => solution.GetDocument(kvp.Key)!.FilePath))
             {
-                var documentId = kvp.Key;
-                var nodes = kvp.Value;
-                var doc = updatedSolution.GetDocument(documentId);
-                if (doc == null) continue;
+                var changes = file.SelectMany(kvp => kvp.Value)
+                    .Select(GetRemovalSpan)
+                    .Distinct()
+                    .OrderBy(span => span.Start)
+                    .Select(span => new TextChange(span, string.Empty));
+                var text = await solution.GetDocument(file.First().Key)!.GetTextAsync();
+                var updatedText = text.WithChanges(changes);
 
-                var root = await doc.GetSyntaxRootAsync();
-                if (root == null) continue;
-
-                // 告訴 Roslyn 追蹤這些節點，以便後續在修改後的樹中找到它們
-                var currentRoot = root.TrackNodes(nodes);
-
-                // 逐一從最新樹中找到追蹤的節點並刪除
-                foreach (var originalNode in nodes)
+                foreach (var documentId in solution.GetDocumentIdsWithFilePath(file.Key))
                 {
-                    var currentNode = currentRoot.GetCurrentNode(originalNode);
-                    if (currentNode != null)
-                    {
-                        currentRoot = currentRoot.RemoveNode(
-                            currentNode, SyntaxRemoveOptions.KeepNoTrivia)!;
-                    }
+                    if (solution.GetDocument(documentId) != null)
+                        updatedSolution = updatedSolution.WithDocumentText(documentId, updatedText);
                 }
-
-                updatedSolution = updatedSolution.WithDocumentSyntaxRoot(documentId, currentRoot);
             }
 
             // 在記憶體中驗證，通過後才寫入檔案。
@@ -286,12 +352,15 @@ namespace ZeroReferences
             bool applied = workspace.TryApplyChanges(updatedSolution);
             if (applied)
             {
+                var cascadedMessage = cascaded.Count == 0
+                    ? string.Empty
+                    : $"\n另連帶刪除 {cascaded.Count} 個方法：\n{string.Join("\n", cascaded.Select(m => m.DisplayName))}";
                 if (notFound.Count > 0)
                 {
                     return (RemoveResult.Partial,
-                        $"已成功刪除 {foundMethods.Count} 個方法（共 {methods.Count} 個，{notFound.Count} 個方法未找到匹配宣告）。");
+                        $"已成功刪除 {foundMethods.Count} 個方法（共 {methods.Count} 個，{notFound.Count} 個方法未找到匹配宣告）。{cascadedMessage}");
                 }
-                return (RemoveResult.Success, $"已成功刪除 {foundMethods.Count} 個方法。");
+                return (RemoveResult.Success, $"已成功刪除 {foundMethods.Count} 個方法。{cascadedMessage}");
             }
             else
             {
@@ -331,26 +400,26 @@ namespace ZeroReferences
         }
 
         /// <summary>
-        /// 找到介面中的方法宣告並標記為待刪除。
-        /// 用於處理 Explicit Interface Implementation 的情況。
+        /// 找到指定符號（介面成員或 partial 方法的另一半）的原始碼宣告，並標記為待刪除。
         /// </summary>
         /// <param name="solution">Roslyn 解決方案物件。</param>
-        /// <param name="ifaceMethod">介面中的方法符號。</param>
+        /// <param name="target">要標記的方法符號。</param>
         /// <param name="nodesToRemove">待刪除節點的字典。</param>
-        private static async Task FindAndMarkInterfaceMethodForRemoval(
+        /// <returns>找到宣告時回傳 true；宣告不在原始碼中（例如來自 NuGet 套件）時回傳 false。</returns>
+        private static async Task<bool> FindAndMarkDeclarationForRemoval(
             Solution solution,
-            IMethodSymbol ifaceMethod,
+            IMethodSymbol target,
             Dictionary<Microsoft.CodeAnalysis.DocumentId, HashSet<MethodDeclarationSyntax>> nodesToRemove)
         {
-            // 遍歷所有方法，找到與介面方法符號匹配的方法
             foreach (var (_, document, method, symbol) in await EnumerateMethodsAsync(solution))
             {
-                if (SymbolEqualityComparer.Default.Equals(symbol, ifaceMethod))
+                if (SymbolEqualityComparer.Default.Equals(symbol, target))
                 {
                     AddNodeToRemove(document.Id, method, nodesToRemove);
-                    return; // 找到後即可返回
+                    return true;
                 }
             }
+            return false;
         }
 
         /// <summary>
@@ -378,11 +447,9 @@ namespace ZeroReferences
                     var implementation = containingType.FindImplementationForInterfaceMember(member);
                     if (SymbolEqualityComparer.Default.Equals(implementation, methodSymbol))
                     {
-                        await FindAndMarkInterfaceMethodForRemoval(
-                            solution, member, nodesToRemove);
-
-                        await FindAllImplementingMethodsForRemoval(
-                            solution, member, nodesToRemove);
+                        // 介面宣告未刪除時，其他類別的實作必須保留
+                        if (await FindAndMarkDeclarationForRemoval(solution, member, nodesToRemove))
+                            await FindAllImplementingMethodsForRemoval(solution, member, nodesToRemove);
                     }
                 }
             }
@@ -486,10 +553,14 @@ namespace ZeroReferences
 
             foreach (var ifaceMethod in symbol.ExplicitInterfaceImplementations)
             {
-                await FindAndMarkInterfaceMethodForRemoval(
-                    solution, ifaceMethod, nodesToRemove);
-                await FindAllImplementingMethodsForRemoval(solution, ifaceMethod, nodesToRemove);
+                if (await FindAndMarkDeclarationForRemoval(solution, ifaceMethod, nodesToRemove))
+                    await FindAllImplementingMethodsForRemoval(solution, ifaceMethod, nodesToRemove);
             }
+
+            // partial 方法的定義與實作必須一起刪除
+            var otherPart = symbol.PartialDefinitionPart ?? symbol.PartialImplementationPart;
+            if (otherPart != null)
+                await FindAndMarkDeclarationForRemoval(solution, otherPart, nodesToRemove);
 
             await FindAndMarkImplicitInterfaceMethodsForRemoval(
                 solution, symbol, nodesToRemove);
@@ -546,19 +617,50 @@ namespace ZeroReferences
         }
 
         /// <summary>
-        /// 建立 MSBuildWorkspace 並註冊診斷事件，記錄載入診斷至 Debug 輸出，
-        /// 並將載入診斷（含 Warning，專案可能不完整）收集到 <paramref name="failures"/>。
+        /// 比對 Roslyn 轉送的 MSBuild 建置訊息，格式取自 Roslyn 的在地化資源。
+        /// 取不到資源時為 null，所有診斷都視為載入失敗。
         /// </summary>
-        private static MSBuildWorkspace CreateWorkspace(out List<string> failures)
+        private static readonly Regex? MSBuildMessagePattern = CreateMSBuildMessagePattern();
+
+        private static Regex? CreateMSBuildMessagePattern()
+        {
+            try
+            {
+                var format = new ResourceManager(
+                    "Microsoft.CodeAnalysis.MSBuild.WorkspaceMSBuildResources", typeof(MSBuildWorkspace).Assembly)
+                    .GetString("Msbuild_failed_when_processing_the_file_0_with_message_1");
+                return format == null ? null : new Regex(
+                    "^" + Regex.Escape(format).Replace(@"\{0}", ".*").Replace(@"\{1}", ".*") + "$",
+                    RegexOptions.Singleline);
+            }
+            catch (MissingManifestResourceException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 建立 MSBuildWorkspace 並註冊診斷事件，記錄載入診斷至 Debug 輸出，
+        /// 將載入失敗收集到 <paramref name="failures"/>，警告收集到 <paramref name="warnings"/>。
+        /// </summary>
+        private static MSBuildWorkspace CreateWorkspace(
+            out List<string> failures, out List<string> warnings)
         {
             var collected = new List<string>();
             failures = collected;
+            var collectedWarnings = new List<string>();
+            warnings = collectedWarnings;
             var workspace = MSBuildWorkspace.Create();
             workspace.RegisterWorkspaceFailedHandler(e =>
             {
                 System.Diagnostics.Debug.WriteLine($"[ZeroReferences] MSBuild 診斷: {e.Diagnostic}");
-                // 部分 MSBuild 載入問題以 Warning 回報，仍可能遺漏文件或引用。
-                collected.Add(e.Diagnostic.Message);
+                // Roslyn 將一般 MSBuild 警告也標為 Failure，無法用 Kind 區分，因此依訊息格式判斷。
+                // 真正中斷載入的情況由 OpenSolutionOrProjectAsync 檢查專案內容。
+                if (e.Diagnostic.Kind == WorkspaceDiagnosticKind.Warning
+                    || MSBuildMessagePattern?.IsMatch(e.Diagnostic.Message) == true)
+                    collectedWarnings.Add(e.Diagnostic.Message);
+                else
+                    collected.Add(e.Diagnostic.Message);
             });
             return workspace;
         }
@@ -572,17 +674,19 @@ namespace ZeroReferences
         /// <summary>
         /// 根據副檔名決定開啟解決方案或專案，回傳 Solution 物件。
         /// .csproj 使用 OpenProjectAsync，.sln/.slnx 使用 OpenSolutionAsync。
+        /// 有 MSBuild 訊息且專案沒有任何組件參考時，代表載入中斷，改列為失敗。
         /// </summary>
         private static async Task<Solution> OpenSolutionOrProjectAsync(
-            MSBuildWorkspace workspace, string path)
+            MSBuildWorkspace workspace, string path, List<string> failures, List<string> warnings)
         {
             string ext = Path.GetExtension(path).ToLower();
-            if (ext == ".csproj")
-            {
-                var project = await workspace.OpenProjectAsync(path);
-                return project.Solution;
-            }
-            return await workspace.OpenSolutionAsync(path);
+            var solution = ext == ".csproj"
+                ? (await workspace.OpenProjectAsync(path)).Solution
+                : await workspace.OpenSolutionAsync(path);
+
+            if (warnings.Count > 0 && solution.Projects.Any(p => p.MetadataReferences.Count == 0))
+                failures.AddRange(warnings);
+            return solution;
         }
     }
 }

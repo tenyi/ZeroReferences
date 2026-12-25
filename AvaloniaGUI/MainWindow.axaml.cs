@@ -36,9 +36,6 @@ public partial class MainWindow : Window
     /// <summary>保存最新一次檢查得到的完整方法清單，供 UI 篩選使用。</summary>
     private readonly List<MethodResult> _allMethodResults = new();
 
-    /// <summary>目前篩選後顯示的結果，順序與 ListBox 項目一致。</summary>
-    private List<MethodResult> _visibleMethodResults = new();
-
     /// <summary>
     /// 建構函式。初始化 XAML 元件。
     /// </summary>
@@ -88,7 +85,6 @@ public partial class MainWindow : Window
                     // 清空之前的結果
                     ResultListBox.ItemsSource = null;
                     _allMethodResults.Clear();
-                    _visibleMethodResults.Clear();
 
                     _solutionPath = filePath;
                     SolutionPathText.Text = _solutionPath;
@@ -111,7 +107,6 @@ public partial class MainWindow : Window
         // 清空之前的結果
         ResultListBox.ItemsSource = null;
         _allMethodResults.Clear();
-        _visibleMethodResults.Clear();
 
         // 防止重複點擊
         CheckProjectButton.IsEnabled = false;
@@ -123,7 +118,8 @@ public partial class MainWindow : Window
         try
         {
             // 執行參照檢查（非同步作業）
-            var result = await ReferenceChecker.Check(_solutionPath);
+            var warnings = new List<string>();
+            var result = await ReferenceChecker.Check(_solutionPath, warnings);
 
             if (result != null)
             {
@@ -131,7 +127,8 @@ public partial class MainWindow : Window
                 ApplyAccessibilityFilter();
 
                 // 顯示結果摘要
-                await ShowInfoMessage("檢查完成", $"檢查完成，計有 {result.Count} 個未參照方法。");
+                await ShowInfoMessage("檢查完成", $"檢查完成，計有 {result.Count} 個未參照方法。" +
+                    (warnings.Count == 0 ? "" : $"\n\n載入警告：\n{string.Join("\n", warnings.Distinct())}"));
             }
         }
         catch (System.Exception ex)
@@ -154,21 +151,40 @@ public partial class MainWindow : Window
     {
         // 取得所有選取的方法結果
         var selectedItems = ResultListBox.SelectedItems?
-            .Cast<string>()
-            .Select(item => _visibleMethodResults.FirstOrDefault(
-                method => method.DisplayName == item))
-            .Where(method => method != null)
             .Cast<MethodResult>()
             .ToList();
 
         if (selectedItems == null || selectedItems.Count == 0) return;
+
+        // 先計算連帶刪除的方法，讓使用者確認完整範圍
+        List<MethodResult> cascaded;
+        RemoveMethodButton.IsEnabled = false;
+        CheckProjectButton.IsEnabled = false;
+        LoadingMessage.Text = "計算刪除範圍中，請稍候...";
+        LoadingOverlay.IsVisible = true;
+        try
+        {
+            cascaded = await ReferenceChecker.GetCascadedMethodsAsync(_solutionPath, selectedItems);
+        }
+        catch (System.Exception ex)
+        {
+            await ShowInfoMessage("錯誤", $"計算刪除範圍時發生錯誤：{ex.Message}");
+            return;
+        }
+        finally
+        {
+            LoadingOverlay.IsVisible = false;
+            RemoveMethodButton.IsEnabled = true;
+            CheckProjectButton.IsEnabled = true;
+        }
 
         // 顯示確認對話框
         string methodList = string.Join("\n", selectedItems.Select(method => method.DisplayName));
         var confirmDialog = new ConfirmDialog(
             "確認刪除",
             $"即將刪除 {selectedItems.Count} 個方法：\n{methodList}\n\n" +
-            "若有實作介面，介面中的方法也會一併刪除。\n\n" +
+            (cascaded.Count == 0 ? "" :
+                $"另會連帶刪除 {cascaded.Count} 個方法：\n{string.Join("\n", cascaded)}\n\n") +
             "確定要繼續嗎？");
 
         bool confirmed = await confirmDialog.ShowDialog<bool>(this);
@@ -195,7 +211,6 @@ public partial class MainWindow : Window
                 // 重新執行檢查以更新清單
                 ResultListBox.ItemsSource = null;
                 _allMethodResults.Clear();
-                _visibleMethodResults.Clear();
 
                 var checkResult = await ReferenceChecker.Check(_solutionPath);
                 if (checkResult != null)
@@ -212,7 +227,6 @@ public partial class MainWindow : Window
                 // 部分成功仍需重新檢查以更新清單
                 ResultListBox.ItemsSource = null;
                 _allMethodResults.Clear();
-                _visibleMethodResults.Clear();
 
                 var checkResult = await ReferenceChecker.Check(_solutionPath);
                 if (checkResult != null)
@@ -273,7 +287,7 @@ public partial class MainWindow : Window
         var selectedItem = (comboBox.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? FilterAll;
 
         // 根據篩選條件過濾方法清單
-        _visibleMethodResults = _allMethodResults.Where(method =>
+        ResultListBox.ItemsSource = _allMethodResults.Where(method =>
         {
             if (selectedItem == FilterPublicOnly)
                 return method.Signature.StartsWith("public ", System.StringComparison.OrdinalIgnoreCase);
@@ -284,9 +298,6 @@ public partial class MainWindow : Window
             return true;
         }).ToList();
 
-        ResultListBox.ItemsSource = _visibleMethodResults
-            .Select(method => method.DisplayName)
-            .ToList();
         RemoveMethodButton.IsEnabled = false;
     }
 

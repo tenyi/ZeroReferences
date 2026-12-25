@@ -28,7 +28,10 @@ public class Program
         try
         {
             // 使用 Core 程式庫的 Check 方法进行分析
-            var unusedMethods = await ReferenceChecker.Check(solutionPath);
+            var warnings = new List<string>();
+            var unusedMethods = await ReferenceChecker.Check(solutionPath, warnings);
+            foreach (var warning in warnings.Distinct())
+                Console.Error.WriteLine($"警告: {warning}");
 
             // 輸出所有未參照方法
             Console.WriteLine($"\n找到 {unusedMethods.Count} 個未參照方法:\n");

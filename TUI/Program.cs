@@ -414,10 +414,13 @@ public class Program
 
         try
         {
-            var results = await ReferenceChecker.Check(_solutionPath);
+            var warnings = new List<string>();
+            var results = await ReferenceChecker.Check(_solutionPath, warnings);
             _allResults.AddRange(results);
             ApplyFilter();
 
+            foreach (var warning in warnings.Distinct())
+                Console.Write($"\n  {YELLOW}⚠ {warning}{RESET}");
             ShowMessage($"{GREEN}  檢查完成，找到 {_allResults.Count} 個未參照方法。按任意鍵繼續...{RESET}");
         }
         catch (Exception ex)
@@ -441,6 +444,21 @@ public class Program
 
         if (methods.Count == 0) return;
 
+        // 先計算連帶刪除的方法，讓使用者確認完整範圍
+        Console.Write(CLEAR_SCREEN);
+        Console.Write(string.Format(MOVE_CURSOR, 1, 1));
+        Console.Write($"\n  {CYAN}計算刪除範圍中...{RESET}");
+        List<MethodResult> cascaded;
+        try
+        {
+            cascaded = await ReferenceChecker.GetCascadedMethodsAsync(_solutionPath, methods);
+        }
+        catch (Exception ex)
+        {
+            ShowMessage($"{RED}  錯誤: {ex.Message}  按任意鍵繼續...{RESET}");
+            return;
+        }
+
         // 確認對話框
         Console.Write(CLEAR_SCREEN);
         Console.Write(string.Format(MOVE_CURSOR, 1, 1));
@@ -456,7 +474,12 @@ public class Program
         if (methods.Count > 10)
             Console.WriteLine($"    ... 還有 {methods.Count - 10} 個");
 
-        Console.WriteLine($"\n  {YELLOW}如有實作介面，介面方法也會一併刪除。{RESET}");
+        if (cascaded.Count > 0)
+        {
+            Console.WriteLine($"\n  {YELLOW}另會連帶刪除 {cascaded.Count} 個方法：{RESET}\n");
+            foreach (var method in cascaded)
+                Console.WriteLine($"    {RED}•{RESET} {method.DisplayName}");
+        }
         Console.Write($"\n  確定刪除？ {BOLD}(Y/N){RESET}: ");
 
         var confirmKey = Console.ReadKey(true);

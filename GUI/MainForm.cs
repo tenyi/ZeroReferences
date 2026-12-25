@@ -39,11 +39,6 @@
         private readonly List<MethodResult> allMethodResults = new List<MethodResult>();
 
         /// <summary>
-        /// 目前篩選後顯示的結果，順序與 ListBox 項目一致。
-        /// </summary>
-        private readonly List<MethodResult> visibleMethodResults = new List<MethodResult>();
-
-        /// <summary>
         /// 存取層級篩選下拉選單。
         /// </summary>
         private ComboBox accessibilityFilterComboBox = null!;
@@ -113,7 +108,6 @@
         private void ApplyAccessibilityFilter()
         {
             resultListBox.Items.Clear();
-            visibleMethodResults.Clear();
 
             string selectedFilter = accessibilityFilterComboBox.SelectedItem?.ToString() ?? AccessibilityFilterAll;
 
@@ -141,8 +135,7 @@
                     }
                 }
 
-                visibleMethodResults.Add(methodResult);
-                resultListBox.Items.Add(methodResult.DisplayName);
+                resultListBox.Items.Add(methodResult);
             }
 
             removeMethodButton.Enabled = resultListBox.SelectedItems.Count > 0;
@@ -160,18 +153,19 @@
         {
             resultListBox.Items.Clear();
             allMethodResults.Clear();
-            visibleMethodResults.Clear();
             // 防止重複點擊並顯示等待游標
             checkProjectButton.Enabled = false;
             UseWaitCursor = true;
 
             try
             {
-                var result = await ReferenceChecker.Check(solutionPath);
+                var warnings = new List<string>();
+                var result = await ReferenceChecker.Check(solutionPath, warnings);
 
                 if (result != null)
                 {
-                    MessageBox.Show($"檢查完成，計有 {result.Count} 個未參照方法。");
+                    MessageBox.Show($"檢查完成，計有 {result.Count} 個未參照方法。" +
+                        (warnings.Count == 0 ? "" : $"\n\n載入警告：\n{string.Join("\n", warnings.Distinct())}"));
 
                     allMethodResults.AddRange(result);
                     ApplyAccessibilityFilter();
@@ -199,7 +193,6 @@
             // 清空之前的結果
             resultListBox.Items.Clear();
             allMethodResults.Clear();
-            visibleMethodResults.Clear();
 
             // 建立並顯示開啟檔案對話框
             using (OpenFileDialog openFileDialog = new OpenFileDialog())
@@ -258,25 +251,36 @@
         private async void removeMethodButton_Click(object sender, EventArgs e)
         {
             // 取得所有選取的方法結果
-            var selectedItems = resultListBox.SelectedItems;
-            if (selectedItems.Count == 0) return;
-
-            // 依 ListBox 順序還原精確的結果模型
-            var methods = new List<MethodResult>();
-            foreach (var item in selectedItems)
-            {
-                var method = visibleMethodResults.FirstOrDefault(
-                    result => result.DisplayName == item.ToString());
-                if (method != null)
-                    methods.Add(method);
-            }
+            var methods = resultListBox.SelectedItems.Cast<MethodResult>().ToList();
             if (methods.Count == 0) return;
+
+            // 先計算連帶刪除的方法，讓使用者確認完整範圍
+            List<MethodResult> cascaded;
+            removeMethodButton.Enabled = false;
+            checkProjectButton.Enabled = false;
+            UseWaitCursor = true;
+            try
+            {
+                cascaded = await ReferenceChecker.GetCascadedMethodsAsync(solutionPath, methods);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"計算刪除範圍時發生錯誤：{ex.Message}", "錯誤", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            finally
+            {
+                removeMethodButton.Enabled = true;
+                checkProjectButton.Enabled = true;
+                UseWaitCursor = false;
+            }
 
             // 彈出確認對話框，顯示即將刪除的方法數量及清單
             string methodList = string.Join("\n", methods.Select(method => method.DisplayName));
             var confirmResult = MessageBox.Show(
                 $"即將刪除 {methods.Count} 個方法：\n{methodList}\n\n" +
-                "若有實作介面，介面中的方法也會一併刪除。\n\n" +
+                (cascaded.Count == 0 ? "" :
+                    $"另會連帶刪除 {cascaded.Count} 個方法：\n{string.Join("\n", cascaded)}\n\n") +
                 "確定要繼續嗎？",
                 "確認刪除",
                 MessageBoxButtons.YesNo,
